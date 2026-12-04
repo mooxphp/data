@@ -80,6 +80,7 @@ class StaticLanguage extends Model
             'pl' => 'pl', // Polish -> Poland
             'zh' => 'cn', // Chinese -> China
             'de' => 'de', // German -> Germany
+            'gsw' => 'ch', // Swiss German -> Switzerland
             'hi' => 'in', // Hindi -> India
             'ja' => 'jp', // Japanese -> Japan
             'ko' => 'kr', // Korean -> South Korea
@@ -190,13 +191,7 @@ class StaticLanguage extends Model
      */
     public function getDisplayNameAttribute(): string
     {
-        $useNativeNames = config('localization.language_selector.use_native_names', true);
-
-        if (! $useNativeNames) {
-            return $this->common_name;
-        }
-
-        if (is_string($this->native_name) && ! empty($this->native_name)) {
+        if (is_string($this->native_name) && $this->native_name !== '') {
             return $this->native_name;
         }
 

@@ -23,7 +23,6 @@ pest()->extends(TestCase::class)
         $this->artisan('db:wipe');
         $this->artisan('optimize:clear');
     })->in('Feature');
-
 /*
 |--------------------------------------------------------------------------
 | Expectations

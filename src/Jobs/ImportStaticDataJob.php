@@ -17,6 +17,8 @@ use Moox\Data\Models\StaticCurrency;
 use Moox\Data\Models\StaticLanguage;
 use Moox\Data\Models\StaticLocale;
 use Moox\Data\Models\StaticTimezone;
+use Moox\Data\Services\RestCountriesClient;
+use Moox\Data\Support\RestCountriesCountryNormalizer;
 
 class ImportStaticDataJob implements ShouldQueue
 {
@@ -191,53 +193,38 @@ class ImportStaticDataJob implements ShouldQueue
         // Variant language codes to skip during import
         // These are regional variants/creoles that aren't needed
         $skipVariantCodes = [
-            'gsw',  // Swiss German -> skip, not needed
+            'gsw', // skip german swiss variant for example
         ];
 
+        $separateLanguageCodes = config('rest-countries.separate_language_codes', ['gsw']);
+
         try {
-            Log::channel('daily')->info('Attempting to fetch data from REST Countries API with multiple calls...');
+            Log::channel('daily')->info('Attempting to fetch data from REST Countries API...');
 
-            // First call: Basic country info (max 10 fields)
-            $response1 = Http::timeout(60)->get('https://restcountries.com/v3.1/all', [
-                'fields' => 'name,cca2,cca3,region,subregion,capital,population,area,flags,currencies',
-            ]);
+            $client = app(RestCountriesClient::class);
+            $normalizer = app(RestCountriesCountryNormalizer::class);
 
-            if ($response1->failed()) {
-                Log::channel('daily')->error('Failed to fetch basic data from REST Countries API. Status: '.$response1->status());
-                Log::channel('daily')->error('Response body: '.$response1->body());
+            $countries = array_map(
+                static fn (array $country): array => $normalizer->normalize($country),
+                $client->listAllCountries([
+                    'names',
+                    'codes',
+                    'region',
+                    'subregion',
+                    'capitals',
+                    'population',
+                    'area.kilometers',
+                    'currencies',
+                    'languages',
+                    'timezones',
+                    'calling_codes',
+                    'tlds',
+                    'memberships',
+                    'postal_code',
+                ])
+            );
 
-                return;
-            }
-
-            // Second call: Additional country info including translations
-            $response2 = Http::timeout(60)->get('https://restcountries.com/v3.1/all', [
-                'fields' => 'cca2,idd,tld,regionalBlocs,postalCode,languages,timezones,translations',
-            ]);
-
-            if ($response2->failed()) {
-                Log::channel('daily')->error('Failed to fetch additional data from REST Countries API. Status: '.$response2->status());
-                Log::channel('daily')->error('Response body: '.$response2->body());
-
-                return;
-            }
-
-            $countriesBasic = $response1->json();
-            $countriesAdditional = $response2->json();
-
-            $countries = [];
-            foreach ($countriesBasic as $country) {
-                $cca2 = $country['cca2'] ?? null;
-                if ($cca2) {
-                    $additional = collect($countriesAdditional)->firstWhere('cca2', $cca2);
-                    if ($additional) {
-                        $countries[] = array_merge($country, $additional);
-                    } else {
-                        $countries[] = $country;
-                    }
-                }
-            }
-
-            Log::channel('daily')->info('Fetched and merged '.count($countries).' countries from REST Countries API');
+            Log::channel('daily')->info('Fetched '.count($countries).' countries from REST Countries API');
 
             // Fetch native names from ApiCountries API
             Log::channel('daily')->info('Fetching native names from ApiCountries API...');
@@ -267,8 +254,8 @@ class ImportStaticDataJob implements ShouldQueue
                 try {
                     Log::channel('daily')->info('Processing country: '.($countryData['cca2'] ?? 'unknown'));
 
-                    if (! isset($countryData['cca2'])) {
-                        Log::channel('daily')->warning('Skipping country - missing cca2 code');
+                    if (! is_string($countryData['cca2'] ?? null) || strlen($countryData['cca2']) !== 2) {
+                        Log::channel('daily')->warning('Skipping country - missing or invalid alpha2 code: '.($countryData['name']['common'] ?? 'unknown'));
 
                         continue;
                     }
@@ -326,24 +313,35 @@ class ImportStaticDataJob implements ShouldQueue
                     if (! empty($countryData['languages'])) {
                         foreach ($countryData['languages'] as $code => $name) {
                             try {
-                                // Skip variant codes that aren't needed
-                                if (in_array($code, $skipVariantCodes)) {
-                                    Log::channel('daily')->info("Skipping variant language {$code} ({$name}) for country {$country->alpha2}");
-
-                                    continue;
-                                }
-
-                                $alpha2 = $alpha3ToAlpha2[$code] ?? $code;
+                                $alpha2 = in_array($code, $separateLanguageCodes, true)
+                                    ? $code
+                                    : ($alpha3ToAlpha2[$code] ?? $code);
                                 $nativeName = $nativeNamesMap[$alpha2] ?? $name;
+                                $isVariantCode = in_array($code, $skipVariantCodes, true)
+                                    && ! in_array($code, $separateLanguageCodes, true);
 
-                                $language = StaticLanguage::updateOrCreate(
-                                    ['alpha2' => $alpha2],
-                                    [
-                                        'alpha3_b' => $code,
-                                        'common_name' => $name,
-                                        'native_name' => $nativeName,
-                                    ]
-                                );
+                                if ($isVariantCode) {
+                                    $language = StaticLanguage::query()->where('alpha2', $alpha2)->first();
+
+                                    if ($language === null) {
+                                        Log::channel('daily')->info("Skipping variant language {$code} ({$name}) for country {$country->alpha2} — parent language {$alpha2} not imported yet");
+
+                                        continue;
+                                    }
+
+                                    $localeName = $language->common_name;
+                                } else {
+                                    $language = StaticLanguage::updateOrCreate(
+                                        ['alpha2' => $alpha2],
+                                        [
+                                            'alpha3_b' => $code,
+                                            'common_name' => $name,
+                                            'native_name' => $nativeName,
+                                        ]
+                                    );
+
+                                    $localeName = $name;
+                                }
 
                                 $locale = $alpha2.'_'.strtoupper($country->alpha2);
                                 StaticLocale::updateOrCreate(
@@ -353,7 +351,7 @@ class ImportStaticDataJob implements ShouldQueue
                                     ],
                                     [
                                         'locale' => $locale,
-                                        'name' => $name,
+                                        'name' => $localeName,
                                         'is_official_language' => true,
                                     ]
                                 );
