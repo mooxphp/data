@@ -18,10 +18,10 @@
     ],
     "require": {
         "astrotomic/laravel-translatable": "^11.16",
-        "moox/core": "5.1.1"
+        "moox/core": "5.2.0"
     },
     "require-dev": {
-        "moox/devtools": "5.1.1"
+        "moox/devtools": "5.2.0"
     },
     "autoload": {
         "psr-4": {
